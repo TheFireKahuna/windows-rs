@@ -25,5 +25,7 @@ pub use roles::{
 // its table of live controls.
 pub use state::{ChromeRow, Controls, Front, Intent, ValueRow, WheelAxis, What, flag};
 pub use state::ReorderUpdate;
+/// What a [`What::Selected`] intent asks of a selection item.
+pub use crate::uia::action::SelectionChange;
 pub(crate) use state::ReorderRow;
 pub use text::{Flow, Shaped, TextAnnotation, TextSource, Written, reactive, shown};
