@@ -128,6 +128,8 @@ pub(crate) struct UiaRow {
     pub flags: ColFlags,
     pub state: State,
     pub range: Option<Range>,
+    /// The help text published for this element, empty where it carries none.
+    pub help: String,
     /// This element's children, by name, in forward order.
     pub children: Vec<String>,
 }
@@ -240,6 +242,7 @@ impl Frame<'_> {
             flags: entry.flags,
             state: tree.state(at),
             range: tree.range(at),
+            help: String::from_utf16_lossy(tree.help(at)),
             children,
         })
     }

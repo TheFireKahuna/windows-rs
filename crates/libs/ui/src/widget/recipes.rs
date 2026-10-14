@@ -114,6 +114,13 @@ pub struct ChoiceStyle {
 pub trait Choice<T> {
     fn selected(&self) -> T;
     fn choose(&self, value: T);
+
+    /// Returns whether `value` can be chosen now; a rail disables every option this refuses.
+    ///
+    /// Read reactively, so an option follows the state that decides it.
+    fn offered(&self, _value: T) -> bool {
+        true
+    }
 }
 
 impl<T: Clone + PartialEq + 'static> Choice<T> for Cell<T> {
@@ -414,7 +421,8 @@ pub fn segmented_with<'a, T: Copy + PartialEq + 'static>(
         .selection(true)
         .children(move |ui| {
             for &(name, option) in options {
-                let (reads, writes) = (Rc::clone(&choice), Rc::clone(&choice));
+                let (reads, writes, offers) =
+                    (Rc::clone(&choice), Rc::clone(&choice), Rc::clone(&choice));
                 ui.control(
                     Some(Chrome::new(roles::OPTION[0], style.radius)),
                     UiaRole::RadioButton,
@@ -423,6 +431,7 @@ pub fn segmented_with<'a, T: Copy + PartialEq + 'static>(
                     },
                 )
                 .selected(move || reads.selected() == option)
+                .disabled(move || !offers.offered(option))
                 .on_click(move || writes.choose(option))
                 .padding_xy(style.inset, Len::ZERO)
                 .justify(Align::Center);

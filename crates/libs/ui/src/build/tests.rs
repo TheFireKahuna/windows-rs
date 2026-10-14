@@ -1380,6 +1380,37 @@ fn disabled_controls_publish_no_input_flags_and_restore_them_when_enabled() {
 }
 
 #[test]
+fn a_rail_disables_the_options_its_choice_refuses() {
+    struct Gated(Cell<u8>, Cell<bool>);
+    impl crate::widget::Choice<u8> for Gated {
+        fn selected(&self) -> u8 { self.0.get() }
+        fn choose(&self, value: u8) { self.0.set(value); }
+        fn offered(&self, value: u8) -> bool { value == 0 || self.1.get() }
+    }
+    let mut rig = Rig::new();
+    let open = Cell::new(false);
+    let mut frame = rig.mount(|ui| {
+        crate::widget::segmented(ui, Gated(Cell::new(0), open), &[("Zero", 0), ("One", 1)]);
+    });
+    assert!(frame.uia("Zero").unwrap().state.has(State::ENABLED));
+    assert!(!frame.uia("One").unwrap().state.has(State::ENABLED));
+    assert!(rig.set(open, true).uia("One").unwrap().state.has(State::ENABLED));
+}
+
+#[test]
+fn a_tip_that_resolves_empty_publishes_no_help() {
+    let mut rig = Rig::new();
+    let shown = Cell::new(false);
+    let mut frame = rig.mount(|ui| {
+        button(ui, "Mode").name("Mode").on_click(|| {}).tip(crate::widget::reactive(move |out| {
+            if shown.get() { out.push_str("Why"); }
+        }));
+    });
+    assert_eq!(frame.uia("Mode").unwrap().help, "");
+    assert_eq!(rig.set(shown, true).uia("Mode").unwrap().help, "Why");
+}
+
+#[test]
 fn selection_and_disabled_bindings_preserve_each_other() {
     for disabled_first in [false, true] {
         let mut rig = Rig::new();

@@ -366,8 +366,9 @@ fn emit_uia(
         }
         None => walk.handlers.get(row.handlers).is_some_and(|handlers| {
             handlers.tip.as_ref().is_some_and(|(text, _)| {
+                let from = out.scratch.len();
                 crate::signal::untracked(|| text.append(out.scratch));
-                true
+                out.scratch.len() > from
             })
         }),
     };

@@ -1520,6 +1520,15 @@ impl Overlays {
         let Some((text, side)) = Host::with(|host| host.tip_of(target)) else {
             return;
         };
+        // Resolved once, here, rather than bound: a description is on screen for a second or two
+        // against a control that is not changing underneath it, so no `Effect` or channel is
+        // installed for it. The one eager resolve in the widget layer.
+        let mut resolved = String::new();
+        text.append(&mut resolved);
+        // A reactive description that resolves empty describes nothing at this moment.
+        if resolved.is_empty() {
+            return;
+        }
         self.hide(focus);
         // On the axis the side is on, so the gap separates the two boxes rather than sliding the
         // description along the control's own edge. `place` reverses it on a flip, so one number
@@ -1537,11 +1546,6 @@ impl Overlays {
                 .gap(gx, gy),
         );
         spec.dwelled = true;
-        // Resolved once, here, rather than bound: a description is on screen for a second or two
-        // against a control that is not changing underneath it, so no `Effect` or channel is
-        // installed for it. The one eager resolve in the widget layer.
-        let mut resolved = String::new();
-        text.append(&mut resolved);
         let id = self.open(focus, spec, move |ui| {
             use crate::layout::{Edge, Len};
             use crate::widget::{Chrome, Flow, TextStyle};
