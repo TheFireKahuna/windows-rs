@@ -1286,6 +1286,15 @@ impl<K> Element<'_, K> {
         self.channel(Prop::GlowOpacity, value)
     }
 
+    /// How far this element's halo spreads now: its Gaussian's σ, in DIPs.
+    ///
+    /// A change springs on the compositor, which blurs the halo again on every frame of the
+    /// spring. The capture feeding the blur is sized from the σ the role authors, so `value`
+    /// must be positive and at most that σ.
+    pub fn halo_sigma<M>(self, value: impl Signal<f32, M> + 'static) -> Self {
+        self.channel(Prop::GlowSigma, value)
+    }
+
     fn halo_style(mut self, halo: HaloStyle) -> Self {
         let node = self.node_id();
         self.host().set_halo(node, halo);
