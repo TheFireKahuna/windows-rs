@@ -48,7 +48,7 @@ pub use handoff::Handoff;
 pub use hwnd::Hwnd;
 pub use key_filter::{KeyFilter, KeyMessage};
 pub use pace::{Pacer, PacerHealth, Tick, WM_FRAME, Wake};
-pub use preferences::client_area_animations;
+pub use preferences::{client_area_animations, double_click_time, menu_show_delay};
 pub use visibility::{Visibility, Watch};
 pub use window::{
     Apartment, MoveSize, Window, WindowBuilder, ensure_dispatcher_queue, initialize_sta, pump, quit, run,

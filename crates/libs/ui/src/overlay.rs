@@ -655,6 +655,8 @@ pub struct Overlays {
     /// without a reply.
     minted: u32,
     dwell: Dwell,
+    /// The rests the dwell machine arms, as the window last reported them.
+    times: DwellTimes,
     /// The depth an invoked choice asked to truncate to, held until the application has run the
     /// handler that choice named. See [`Overlays::after_dispatch`].
     after: Option<usize>,
@@ -668,6 +670,11 @@ impl Overlays {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Takes the rests the window read from the system, for every delay armed from now on.
+    pub(crate) fn set_times(&mut self, times: DwellTimes) {
+        self.times = times;
     }
 
     /// Returns how many overlays are open.
@@ -1337,16 +1344,49 @@ impl Drop for Overlays {
 // when the pointer goes anywhere. Only how the overlay was opened separates them, which is why
 // an overlay records that rather than inferring it from the kind.
 
-/// How long a pointer must rest on a target before its description appears, in milliseconds.
+/// How long a pointer must rest on a target before what it is owed opens, in milliseconds.
 ///
-/// Tuned by feel rather than derived.
-pub const TIP_DELAY_MS: u32 = 500;
-/// How long a pointer must rest on an expandable row before its submenu opens, in milliseconds.
-///
-/// Shorter than [`TIP_DELAY_MS`], because the pointer is already travelling along the rows of a
-/// menu it opened rather than crossing unrelated chrome.
-pub const SUBMENU_DELAY_MS: u32 = 250;
+/// Neither is chosen here. Each is a setting the system publishes for exactly this case, read on
+/// the window thread when the window is created and again on `WM_SETTINGCHANGE`, so a machine
+/// tuned for slower input waits longer here as it does everywhere else. A delay is armed per
+/// use, so a change applies to the next one armed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DwellTimes {
+    /// Before a description appears: the double-click time, which is what the system's own
+    /// tooltip control derives its initial delay from.
+    pub tip_ms: u32,
+    /// Before an expandable row opens its submenu: `SPI_GETMENUSHOWDELAY`, the wait the system
+    /// names for this case.
+    pub submenu_ms: u32,
+}
+
+impl Default for DwellTimes {
+    /// Returns the system's own defaults, for a stack no window has reported to.
+    fn default() -> Self {
+        Self {
+            tip_ms: 500,
+            submenu_ms: 400,
+        }
+    }
+}
+
+impl DwellTimes {
+    /// Reads both settings from the system.
+    ///
+    /// # Errors
+    ///
+    /// The menu delay could not be read.
+    pub(crate) fn system() -> windows_core::Result<Self> {
+        Ok(Self {
+            tip_ms: windows_window::double_click_time(),
+            submenu_ms: windows_window::menu_show_delay()?,
+        })
+    }
+}
+
 /// How long a description's fade out takes, in milliseconds.
+///
+/// A fade rather than a wait, so no input-timing setting bears on it, and authored.
 pub const TIP_EXIT_MS: u32 = 90;
 /// The gap between a control and its description, in DIPs.
 ///
@@ -1466,9 +1506,9 @@ impl Overlays {
         }
         self.cancel();
         let ms = if owed == Owed::Submenu {
-            SUBMENU_DELAY_MS
+            self.times.submenu_ms
         } else {
-            TIP_DELAY_MS
+            self.times.tip_ms
         };
         let delay = Host::with(|host| host.delay(ms));
         self.dwell.pending = Some((target, owed, delay));
@@ -2468,6 +2508,38 @@ mod tests {
             0,
             "a press in the same batch still revealed a description"
         );
+    }
+
+    /// A description waits the rest the window last read from the system, not a constant, and
+    /// a change applies to the next delay armed.
+    #[test]
+    fn a_description_waits_the_rest_the_system_reported() {
+        let mut patch = fixture();
+        let mut ids = Vec::new();
+        let _mount = mounted(&mut patch, |ui| {
+            for label in ["a", "b"] {
+                ids.push(button(ui, label).name("row").tip("described").control_id());
+            }
+        });
+        let armed = |patch: &mut SinkPatch| {
+            let ms = patch.ops().iter().find_map(|op| match op {
+                Op::Delay { ms: Some(ms), .. } => Some(*ms),
+                _ => None,
+            });
+            patch.clear();
+            ms
+        };
+
+        let mut overlays = Overlays::new();
+        let mut ops = Ops::default();
+        overlays.settle(&[hover(Some(ids[0]))], &[], &mut ops.0);
+        Host::flush(&mut patch);
+        assert_eq!(armed(&mut patch), Some(DwellTimes::default().tip_ms));
+
+        overlays.set_times(DwellTimes { tip_ms: 900, submenu_ms: 650 });
+        overlays.settle(&[hover(Some(ids[1]))], &[], &mut ops.0);
+        Host::flush(&mut patch);
+        assert_eq!(armed(&mut patch), Some(900));
     }
 
     /// Dropping the stack releases a pending delay rather than leaving a batch open.

@@ -538,6 +538,7 @@ row! {
         && b.fields.is_empty()
         && b.size.is_none()
         && b.env.is_none()
+        && b.dwell.is_none()
         && b.preview_done.is_none(),
     columns {
         /// Read by `Host::field_update` and `deliver_field_commits`.
@@ -556,6 +557,8 @@ row! {
         /// Read by `Host::set_env`: the DPI every layout is solved against and the transform
         /// every colour passes.
         env: Option<Env>,
+        /// Read by `Overlays::set_times`: the rests the window last read from the system.
+        dwell: Option<crate::overlay::DwellTimes>,
         /// Preview held until the app returns this identity with the callback's patch.
         preview_done: Option<u64>,
     }
@@ -569,6 +572,7 @@ row! {
     empty: |b| b.reports.is_empty()
         && !b.correlation_changed
         && b.springs_enabled.is_none()
+        && b.dwell.is_none()
         && b.intents.is_empty()
         && b.caption.is_none()
         && b.fields.is_empty()
@@ -598,6 +602,8 @@ row! {
         correlation_changed: bool,
         /// Controls whether subsequent compositor springs animate or snap to their targets.
         springs_enabled: Option<bool>,
+        /// The dwell rests, where the system's settings were read; relayed to the app thread.
+        dwell: Option<crate::overlay::DwellTimes>,
         /// The client size in DIPs, where it changed.
         size: Option<Vector2>,
         /// The display the window is on, where it changed.
@@ -985,6 +991,8 @@ mod tests {
             b.reports.push(Report::CaptureLost);
         });
         cleared_is_empty(ToScene::default(), |b| b.springs_enabled = Some(false));
+        cleared_is_empty(ToScene::default(), |b| b.dwell = Some(Default::default()));
+        cleared_is_empty(Up::default(), |b| b.dwell = Some(Default::default()));
         cleared_is_empty(InputDown::default(), |b| b.hits_changed = true);
     }
 

@@ -335,6 +335,9 @@ impl App {
         // What the compositor reported: the realization window a position moved, the overlay a
         // dwell opened, the runs a grid change invalidated.
         crate::layout::scroll_observe(&up.events);
+        if let Some(times) = up.dwell {
+            self.overlays.set_times(times);
+        }
         self.overlays.scene(&up.events, &mut self.focus);
         if up.events.iter().any(|e| {
             matches!(
@@ -908,6 +911,7 @@ impl SceneThread {
         if let Some(enabled) = to.springs_enabled {
             self.scene.set_springs_enabled(enabled);
         }
+        self.up.dwell = to.dwell.or(self.up.dwell);
         self.up.size = to.size.or(self.up.size);
         // The ground's grain is the one layer with an extent, and this is where the extent
         // arrives. Cheap on every size but the ones that outgrow the allocation.
