@@ -8,15 +8,17 @@
 //! at threshold crossing; later samples reuse that storage and retarget neighbors only when
 //! the insertion index changes.
 //!
-//! Interaction state is held per window, not per control. The pointer and the keyboard are each
-//! one physical thing, so a second hovered control cannot exist to carry a bit.
+//! Interaction state is held per window, not per control. Hover and focus are singular, because
+//! the pointer and the keyboard are each one physical thing. A press is per contact: every
+//! contact's grip is a row of a fixed column, so two contacts on two controls are two independent
+//! gestures.
 
 use super::roles::{FOCUS_OUTSET, ScalarPart, TURN_SWEEP, fraction_of};
 #[path = "reorder.rs"]
 mod reorder;
 pub use reorder::ReorderUpdate;
 pub(crate) use reorder::ReorderRow;
-use crate::gesture::{DragUpdate, Phase, Recognised};
+use crate::gesture::{DragUpdate, Phase, Recognised, SLOTS};
 use crate::input::{KeyKind, Report};
 use crate::uia::Action;
 use windows_numerics::Vector2;
@@ -281,6 +283,53 @@ pub enum What {
     Part(SubId),
 }
 
+/// One live contact's hold on the control it pressed.
+///
+/// Contacts on one control are one gesture, and its first contact leads it: a later contact on a
+/// control already held keeps it pressed and moves nothing, so a second finger landing on a fader
+/// cannot make the thumb jump to it, and the gesture ends with its leader. Contacts on different
+/// controls each lead their own.
+#[derive(Copy, Clone)]
+struct Grip {
+    contact: u32,
+    /// The control pressed, or `NONE` where the row is free.
+    target: ControlId,
+    leads: bool,
+    /// Whether a value was grabbed, and the fraction it stood at when the contact landed.
+    ///
+    /// A turn is a displacement from the contact's origin, so each sample applies to this rather
+    /// than accumulating onto the last one, which would drift by the samples the recogniser
+    /// coalesced. A cancel restores it.
+    grabbed: bool,
+    grab_at: f32,
+    /// Whether a declared two-axis drag raised a sample, the last one, and whether it ever passed
+    /// the threshold.
+    ///
+    /// `decided` is sticky. Below the threshold a drag has no axis and no meaning, so a nudge
+    /// while clicking is a click; once locked it stays locked, so a release ends the drag rather
+    /// than being a tap. The phase of the last sample alone cannot answer that, because a locked
+    /// drag reports zero displacement on the axis it does not own and can sample as though nothing
+    /// moved.
+    dragging: bool,
+    decided: bool,
+    drag_last: Option<DragUpdate>,
+}
+
+impl Default for Grip {
+    fn default() -> Self {
+        Self {
+            contact: 0,
+            target: ControlId::NONE,
+            leads: false,
+            grabbed: false,
+            grab_at: 0.0,
+            dragging: false,
+            decided: false,
+            drag_last: None,
+        }
+    }
+}
+
 /// The front thread's control tables and the interaction state over them.
 ///
 /// Dense and generational: a control's index is its slot for the life of its mount, and the
@@ -296,31 +345,24 @@ pub struct Controls {
     chrome: Slots<CONTROL, ChromeRow>,
     values: Slots<CONTROL, HeldValue>,
     hovered: ControlId,
-    pressed: ControlId,
+    /// One row per live contact; the doorbell's slot table bounds them at [`SLOTS`].
+    grips: [Grip; SLOTS],
+    /// The window command pressed through the caption, whose pointer stream the system owns, so
+    /// no contact and no grip exist for it.
+    caption_pressed: ControlId,
+    /// The contact that owns the window's one drag preview and reorder, from its first sample on
+    /// a control that has either until it ends. A second contact dragging such a control while
+    /// this one holds them moves nothing.
+    lane: Option<u32>,
     focused: ControlId,
     /// Input focus survives pointer presses that hide the external keyboard ring.
     input_focus: ControlId,
     /// The observed scope the application was last told about, so a crossing between two children
     /// of one scope is not an edge.
     observed: ControlId,
-    /// The control being turned, and the fraction it stood at when the contact landed.
-    ///
-    /// A turn is a displacement from the contact's origin, so each sample applies to this rather
-    /// than accumulating onto the last one, which would drift by the samples the recogniser
-    /// coalesced. A cancel restores it.
-    grabbed: ControlId,
-    grab_at: f32,
-    /// The control a declared two-axis drag runs on, the last sample it raised, and whether it
-    /// ever passed the threshold.
-    ///
-    /// `decided` is sticky. Below the threshold a drag has no axis and no meaning, so a nudge
-    /// while clicking is a click; once locked it stays locked, so a release ends the drag rather
-    /// than being a tap. The phase of the last sample alone cannot answer that, because a locked
-    /// drag reports zero displacement on the axis it does not own and can sample as though nothing
-    /// moved.
-    dragged: ControlId,
-    drag_last: Option<DragUpdate>,
-    decided: bool,
+    /// The control a stepped wheel last moved, the detents its steps have not taken, and whether
+    /// that wheel ran up. Wheeling another control, or the other way, discards the carry.
+    wheel_rest: (ControlId, f32, bool),
     /// A gesture the app thread superseded by editing the value under it, raised on the next tick
     /// because adoption has no intent buffer.
     superseded: ControlId,
@@ -392,7 +434,7 @@ impl Controls {
         // Retirement is part of adoption and not an optional driver step: a late report can never
         // reach a visual this same patch destroyed.
         for &id in released {
-            if id == self.dragged { front.scene.end_drag_preview(); }
+            if self.lane_grip().is_some_and(|g| g.target == id) { front.scene.end_drag_preview(); }
             self.release(id);
         }
         for &(id, row) in chrome {
@@ -405,11 +447,13 @@ impl Controls {
             let held = self.value(id);
             let source = row.fraction;
             if self.values.get(id).is_some_and(|v| {
-                held.revision == row.revision && (self.grabbed == id || v.source == source)
+                held.revision == row.revision && (self.grabbing(id) || v.source == source)
             }) {
                 row.fraction = held.fraction;
-            } else if self.grabbed == id && held.revision != row.revision {
-                self.grabbed = ControlId::NONE;
+            } else if self.grabbing(id) && held.revision != row.revision {
+                for grip in self.grips.iter_mut().filter(|g| g.target == id) {
+                    grip.grabbed = false;
+                }
                 (self.superseded, self.superseded_at) = (id, row.revision);
             }
             let moved = (held.rest, held.travel, held.parts, held.extent)
@@ -486,16 +530,17 @@ impl Controls {
     }
 
     pub(crate) fn reorder_pointer(&self) -> Option<(ControlId, Point, [f32; 2])> {
-        let update = self.drag_last?;
+        let grip = self.lane_grip()?;
+        let update = grip.drag_last?;
         let span = self.reorders.span()?;
-        (!self.dragged.is_none() && self.decided).then_some((self.dragged, update.at, span))
+        (grip.dragging && grip.decided).then_some((grip.target, update.at, span))
     }
 
     pub(crate) fn refresh_reorder(&mut self, front: &mut Front<'_>, out: &mut Vec<Intent>) -> Result<()> {
         let Some((target, at, _)) = self.reorder_pointer() else { return Ok(()); };
         let (update, changed) = self.reorders.moved(at, false, front)?;
         self.translation_changed |= changed;
-        let delta = self.drag_last.unwrap().delta;
+        let delta = self.lane_grip().and_then(|g| g.drag_last).map_or(Default::default(), |u| u.delta);
         self.translation_changed |= self.reorders.follow_preview(Vector2::new(delta.x, delta.y), front.scene.hits());
         if let Some(update) = update { out.push(Intent { target, what: What::Reordered(update) }); }
         Ok(())
@@ -521,7 +566,7 @@ impl Controls {
         let mut changed = false;
         for (id, node, state) in &self.translations {
             if self.reorders.contains(*id) { continue; }
-            let active = [self.hovered, self.pressed, self.focused].into_iter().any(|source| {
+            let active = [self.hovered, self.pressed(), self.focused].into_iter().any(|source| {
                 !source.is_none() && front.scene.hits().entry(source).is_some()
                     && front.scene.hits().in_translation(*id, source)
             });
@@ -602,17 +647,22 @@ impl Controls {
         });
         self.chrome.take(id);
         self.values.take(id);
+        if self.lane_grip().is_some_and(|g| g.target == id) {
+            self.lane = None;
+        }
+        for grip in self.grips.iter_mut().filter(|g| g.target == id) {
+            *grip = Grip::default();
+        }
         for slot in [
             &mut self.tapped,
             &mut self.hovered,
-            &mut self.pressed,
+            &mut self.caption_pressed,
             &mut self.focused,
             &mut self.input_focus,
             &mut self.ring_on,
             &mut self.observed,
-            &mut self.grabbed,
-            &mut self.dragged,
             &mut self.superseded,
+            &mut self.wheel_rest.0,
         ]
         .into_iter()
         .chain(self.revealed.iter_mut())
@@ -646,14 +696,17 @@ impl Controls {
             });
         }
         // A control that stopped being interactive under a live contact never sends a release.
-        let dropped = !self.pressed.is_none()
-            && front
-                .scene
-                .hits()
-                .entry(self.pressed)
-                .is_none_or(|entry| !entry.flags.contains(HitFlags::INTERACTIVE));
-        if dropped {
-            self.end(self.pressed, None, front, out)?;
+        for at in 0..SLOTS {
+            let grip = self.grips[at];
+            let dropped = !grip.target.is_none()
+                && front
+                    .scene
+                    .hits()
+                    .entry(grip.target)
+                    .is_none_or(|entry| !entry.flags.contains(HitFlags::INTERACTIVE));
+            if dropped {
+                self.end(grip.contact, None, front, out)?;
+            }
         }
         for report in reports {
             self.one(report, front, out)?;
@@ -743,10 +796,10 @@ impl Controls {
         pressed: Option<ControlId>,
         front: &mut Front<'_>,
     ) -> Result<()> {
-        let was = [self.hovered, self.pressed];
+        let was = [self.hovered, self.caption_pressed];
         self.hovered = hover.unwrap_or(ControlId::NONE);
-        self.pressed = pressed.unwrap_or(ControlId::NONE);
-        for id in [was[0], was[1], self.hovered, self.pressed] {
+        self.caption_pressed = pressed.unwrap_or(ControlId::NONE);
+        for id in [was[0], was[1], self.hovered, self.caption_pressed] {
             self.wash(id, front)?;
         }
         self.reveals(front)
@@ -778,31 +831,48 @@ impl Controls {
                 }
                 self.move_ring(front)?;
             }
-            Report::Pressed { target, sample, .. } => {
+            Report::Pressed { target, contact, sample, .. } => {
                 if self.tapped != target { self.tapped = ControlId::NONE; }
                 if self.chrome.get(target).is_none() {
                     return Ok(());
                 }
-                self.translation_changed |= self.reorders.reset(front)?;
-                front.scene.end_drag_preview();
+                // A press with nothing else held clears what the last gesture left behind. One
+                // landing beside a live gesture leaves that gesture's preview and reorder alone.
+                if self.lane.is_none() {
+                    self.translation_changed |= self.reorders.reset(front)?;
+                    front.scene.end_drag_preview();
+                }
+                // The doorbell binds at most `SLOTS` contacts, so a row is free for every one it
+                // reports; a contact reported twice keeps its first row.
+                let Some(at) = self.grips.iter().position(|g| g.target.is_none()) else {
+                    return Ok(());
+                };
+                if self.grip(contact).is_some() {
+                    return Ok(());
+                }
                 self.focused = ControlId::NONE;
-                self.pressed = target;
+                let leads = !self.grips.iter().any(|g| g.target == target && g.leads);
                 // Where the value stood when the contact landed: a turn is measured from it, and
                 // a cancel puts it back. A control carrying no value grabs nothing, so its
-                // canceled contact restores nothing and reports no number.
-                (self.grabbed, self.grab_at) = if self.flags(target) & flag::VALUED != 0 {
-                    (target, self.value(target).fraction)
-                } else {
-                    (ControlId::NONE, 0.0)
+                // canceled contact restores nothing and reports no number. A fresh contact starts
+                // undecided, whatever the last one ended as.
+                let grabbed = leads && self.flags(target) & flag::VALUED != 0;
+                self.grips[at] = Grip {
+                    contact,
+                    target,
+                    leads,
+                    grabbed,
+                    grab_at: if grabbed { self.value(target).fraction } else { 0.0 },
+                    ..Grip::default()
                 };
-                // A fresh contact starts undecided, whatever the last one ended as.
-                (self.dragged, self.decided, self.drag_last) = (ControlId::NONE, false, None);
                 self.hide_ring(front)?;
                 self.wash(target, front)?;
-                self.slide(target, sample.raw, How::Sprung, front, out)?;
+                if leads {
+                    self.slide(target, sample.raw, How::Sprung, front, out)?;
+                }
             }
             // The thumb moves here, in this tick, before the number is queued.
-            Report::Moved { target, sample, .. } if self.pressed == target => {
+            Report::Moved { target, contact, sample, .. } if self.leads(contact, target) => {
                 self.slide(target, sample.raw, How::Carried, front, out)?;
             }
             // A turned control is a single-pointer rotation about its own centre, so its value
@@ -810,14 +880,27 @@ impl Controls {
             // platform reports degrees, positive clockwise, and clockwise is more.
             Report::Gesture {
                 target,
+                contact,
                 event: Recognised::ManipulationUpdated { cumulative, .. },
-                ..
-            } if self.flags(target) & flag::TURN != 0 && self.grabbed == target => {
+            } if self.flags(target) & flag::TURN != 0
+                && self.grip(contact).is_some_and(|at| {
+                    let grip = self.grips[at];
+                    grip.target == target && grip.grabbed
+                }) =>
+            {
+                let at = self.grip(contact).map_or(0.0, |at| self.grips[at].grab_at);
                 let turned = cumulative.rotation.to_radians() / TURN_SWEEP;
-                self.put(target, self.grab_at + turned, How::Carried, front, out)?;
+                self.put(target, at + turned, How::Carried, front, out)?;
             }
-            Report::Dragged { target, update, .. } if self.flags(target) & flag::DRAGS != 0 => {
-                if self.pressed != target { return Ok(()); }
+            Report::Dragged { target, contact, update } if self.flags(target) & flag::DRAGS != 0 => {
+                let Some(at) = self.grip(contact).filter(|&at| self.grips[at].target == target
+                    && self.grips[at].leads) else { return Ok(()); };
+                // The window has one drag preview and one reorder, so a control that uses either
+                // drags only while no other contact holds them.
+                if self.flags(target) & flag::DRAG_PREVIEW != 0 || self.reorders.contains(target) {
+                    if self.lane.is_some_and(|held| held != contact) { return Ok(()); }
+                    self.lane = Some(contact);
+                }
                 if self.flags(target) & flag::DRAG_PREVIEW != 0 {
                     if update.decided {
                         if let Some(&(_, node)) = self.previews.iter().find(|row| row.0 == target) {
@@ -827,9 +910,9 @@ impl Controls {
                     }
                     front.scene.move_drag_preview(Vector2 { x: update.delta.x, y: update.delta.y });
                 }
-                self.decided =
-                    (self.dragged == target && self.decided) || update.phase != Phase::Undecided;
-                (self.dragged, self.drag_last) = (target, Some(update));
+                let grip = &mut self.grips[at];
+                grip.decided = (grip.dragging && grip.decided) || update.phase != Phase::Undecided;
+                (grip.dragging, grip.drag_last) = (true, Some(update));
                 if self.reorders.contains(target) {
                     let (reorder, changed) = self.reorders.moved(update.at, update.decided, front)?;
                     self.translation_changed |= changed;
@@ -844,12 +927,23 @@ impl Controls {
                     what: What::Dragged(update),
                 });
             }
-            Report::Released { target, at, .. } => self.end(target, Some(at), front, out)?,
-            Report::Canceled { target, .. } => {
+            Report::Released { contact, at, .. } => self.end(contact, Some(at), front, out)?,
+            Report::Canceled { contact, .. } => {
                 self.tapped = ControlId::NONE;
-                self.end(target, None, front, out)?;
+                self.end(contact, None, front, out)?;
             }
-            Report::CaptureLost | Report::Dismiss { .. } => self.tapped = ControlId::NONE,
+            // The window lost focus and the router released every contact with it, raising no
+            // per-contact cancel. Each held control is put back where its contact found it.
+            Report::CaptureLost => {
+                self.tapped = ControlId::NONE;
+                for at in 0..SLOTS {
+                    let grip = self.grips[at];
+                    if !grip.target.is_none() {
+                        self.end(grip.contact, None, front, out)?;
+                    }
+                }
+            }
+            Report::Dismiss { .. } => self.tapped = ControlId::NONE,
             Report::Gesture { target, event: Recognised::Tapped { at, count }, .. } =>
             {
                 let hit = (at.x.is_finite() && at.y.is_finite()
@@ -865,20 +959,24 @@ impl Controls {
                 }
             }
             // A horizontal slider takes the tilted wheel as a step count, as a dial takes its
-            // detents; the rotated wheel stays with the scroll container it sits in.
-            Report::Wheel { target, axis: WheelAxis::Tilt, notches }
-                if notches.is_finite() && notches != 0.0 && self.dragged.is_none()
-                    && self.flags(target) & (flag::SLIDE | flag::VERTICAL | flag::DISABLED) == flag::SLIDE
+            // detents; the rotated wheel stays with the scroll container it sits in. A knob and a
+            // vertical slider take the rotated wheel the same way, because it runs along them.
+            Report::Wheel { target, axis, notches }
+                if notches.is_finite() && notches != 0.0 && !self.dragging()
+                    && self.wheel_steps_along(target, axis)
                     && self.value(target).span > 0.0
                     && front.scene.hits().entry(target).is_some_and(|hit| {
                         hit.flags.contains(HitFlags::WHEEL)
                     }) =>
             {
                 let row = self.value(target);
-                self.settle(target, row.fraction + notches * row.quantum(), front, out)?;
+                let steps = self.wheel_steps(target, notches, row);
+                if steps != 0.0 {
+                    self.settle(target, row.fraction + steps * row.quantum(), front, out)?;
+                }
             }
             Report::Wheel { target, axis: WheelAxis::Rotate, notches }
-                if notches.is_finite() && notches != 0.0 && self.dragged.is_none()
+                if notches.is_finite() && notches != 0.0 && !self.dragging()
                     && self.chrome.get(target).is_some_and(|row| row.flags & flag::DISABLED == 0)
                     && front.scene.hits().entry(target).is_some_and(|hit| {
                         hit.flags.contains(HitFlags::WHEEL)
@@ -932,37 +1030,52 @@ impl Controls {
         Ok(())
     }
 
-    /// Ends the contact on `target`, at the point it lifted, or nowhere when it was taken away.
+    /// Ends `contact`, at the point it lifted, or nowhere when it was taken away.
     ///
     /// A release and a cancel are the same unwind with two differences — a cancel puts the value
     /// back where the contact found it and commits nothing — so they share the order in which the
     /// press, the grab and the drag are let go, and the wash is re-derived once for both.
     ///
+    /// A contact that joined a gesture another contact leads ends silently: it moved nothing, so
+    /// it has nothing to commit or put back.
+    ///
     /// A scroll rail belongs to the scroll front and carries no chrome row. Its release must not
     /// become a menu choice or an application click.
     fn end(
         &mut self,
-        target: ControlId,
+        contact: u32,
         at: Option<Point>,
         front: &mut Front<'_>,
         out: &mut Vec<Intent>,
     ) -> Result<()> {
-        if self.pressed != target || self.chrome.get(target).is_none() {
+        let Some(slot) = self.grip(contact) else {
+            return Ok(());
+        };
+        let grip = core::mem::take(&mut self.grips[slot]);
+        let target = grip.target;
+        let laned = self.lane == Some(contact);
+        if laned {
+            self.lane = None;
+        }
+        if self.chrome.get(target).is_none() {
             return Ok(());
         }
-        self.pressed = ControlId::NONE;
-        let grabbed = core::mem::replace(&mut self.grabbed, ControlId::NONE) == target;
-        let dragged = core::mem::replace(&mut self.dragged, ControlId::NONE) == target;
-        if dragged && self.decided && at.is_some() {
-            self.preview_release = front.scene.drag_preview_epoch();
-        } else {
-            front.scene.end_drag_preview();
+        let (grabbed, dragged, decided) = (grip.grabbed, grip.dragging, grip.decided);
+        if laned || self.lane.is_none() {
+            if dragged && decided && at.is_some() {
+                self.preview_release = front.scene.drag_preview_epoch();
+            } else {
+                front.scene.end_drag_preview();
+            }
         }
         self.wash(target, front)?;
+        if !grip.leads {
+            return Ok(());
+        }
         // A decided drag ends here and is not also a tap: the two are the same contact, and
         // raising both would run the click handler at the end of every reorder. A canceled one
         // ends the same way carrying nothing, which is the whole of what a drag handler is told.
-        if dragged && self.decided {
+        if dragged && decided {
             if self.reorders.contains(target) {
                 let update = if let Some(at) = at {
                     let (_, changed) = self.reorders.moved(at, false, front)?;
@@ -977,13 +1090,13 @@ impl Controls {
             }
             out.push(Intent {
                 target,
-                what: What::DragEnded(at.and(self.drag_last)),
+                what: What::DragEnded(at.and(grip.drag_last)),
             });
             return Ok(());
         }
         let Some(at) = at else {
             if grabbed {
-                self.put(target, self.grab_at, How::Sprung, front, out)?;
+                self.put(target, grip.grab_at, How::Sprung, front, out)?;
             }
             out.push(Intent {
                 target,
@@ -1145,7 +1258,7 @@ impl Controls {
             0.0
         } else if self.input_focus == id && row.flags & flag::FOCUS_WASH != 0 {
             1.0
-        } else if self.pressed == id {
+        } else if self.held(id) {
             row.press
         } else if self.hovered == id {
             row.hover
@@ -1184,7 +1297,7 @@ impl Controls {
     /// value immediately and would jump at the start of the hold rather than at its end.
     fn reveals(&mut self, front: &mut Front<'_>) -> Result<()> {
         let mut next = [ControlId::NONE; 6];
-        for (slot, source) in [self.hovered, self.pressed, self.focused]
+        for (slot, source) in [self.hovered, self.pressed(), self.focused]
             .into_iter()
             .enumerate()
         {
@@ -1270,6 +1383,78 @@ impl Controls {
             .retarget(self.ring, Prop::Opacity, Bind::Set(Value::Scalar(0.0)), front.back)
     }
 
+    /// Returns whether `id` steps its own value on the wheel `axis`: the one that runs along it.
+    fn wheel_steps_along(&self, id: ControlId, axis: WheelAxis) -> bool {
+        let flags = self.flags(id);
+        if flags & flag::DISABLED != 0 {
+            return false;
+        }
+        match axis {
+            WheelAxis::Tilt => flags & (flag::SLIDE | flag::VERTICAL) == flag::SLIDE,
+            WheelAxis::Rotate => {
+                flags & flag::TURN != 0 || flags & (flag::SLIDE | flag::VERTICAL) == flag::SLIDE | flag::VERTICAL
+            }
+        }
+    }
+
+    /// Returns the whole steps `notches` of wheel move `id` by.
+    ///
+    /// A stepped value carries what its steps have not taken, so a high-resolution wheel's partial
+    /// notches add up to steps instead of each rounding back to where it started. A step is taken
+    /// at half a detent, because a detent the system reports is not exactly `1.0`: truncating
+    /// would drop a notch that arrived as `0.98`. Turning the wheel back discards the carry, so a
+    /// reversal moves at its first detent. A continuous value takes every notch whole.
+    fn wheel_steps(&mut self, id: ControlId, notches: f32, row: ValueRow) -> f32 {
+        if row.step <= 0.0 {
+            return notches;
+        }
+        let (owner, carry, up) = self.wheel_rest;
+        let held = if owner == id && up == (notches > 0.0) { carry } else { 0.0 };
+        let total = held + notches;
+        let steps = total.round();
+        self.wheel_rest = (id, total - steps, notches > 0.0);
+        steps
+    }
+
+    /// Returns the row `contact` holds, if it holds one.
+    fn grip(&self, contact: u32) -> Option<usize> {
+        self.grips.iter().position(|g| !g.target.is_none() && g.contact == contact)
+    }
+
+    /// Returns whether `contact` leads the gesture on `target`.
+    fn leads(&self, contact: u32, target: ControlId) -> bool {
+        self.grip(contact).is_some_and(|at| self.grips[at].target == target && self.grips[at].leads)
+    }
+
+    /// Returns whether a contact holds `id` grabbed, so the value under it is the gesture's.
+    fn grabbing(&self, id: ControlId) -> bool {
+        !id.is_none() && self.grips.iter().any(|g| g.target == id && g.grabbed)
+    }
+
+    /// Returns whether any contact, or the caption, holds `id` pressed.
+    fn held(&self, id: ControlId) -> bool {
+        !id.is_none() && (self.caption_pressed == id || self.grips.iter().any(|g| g.target == id))
+    }
+
+    /// Returns whether any contact is running a declared two-axis drag.
+    fn dragging(&self) -> bool {
+        self.grips.iter().any(|g| !g.target.is_none() && g.dragging)
+    }
+
+    /// Returns the grip of the contact holding the drag lane.
+    fn lane_grip(&self) -> Option<Grip> {
+        self.lane.and_then(|contact| self.grip(contact)).map(|at| self.grips[at])
+    }
+
+    /// Returns the control a reveal or a translation treats as pressed: the caption's command, or
+    /// the first held control.
+    fn pressed(&self) -> ControlId {
+        if !self.caption_pressed.is_none() {
+            return self.caption_pressed;
+        }
+        self.grips.iter().find(|g| !g.target.is_none()).map_or(ControlId::NONE, |g| g.target)
+    }
+
     /// Returns `id` where it still has a row, and `NONE` otherwise.
     fn live(&self, id: Option<ControlId>) -> ControlId {
         id.filter(|id| self.chrome.get(*id).is_some())
@@ -1310,6 +1495,10 @@ mod reveal_tests;
 #[cfg(test)]
 #[path = "wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "contact_tests.rs"]
+mod contact_tests;
 
 #[cfg(test)]
 #[path = "double_tap_tests.rs"]

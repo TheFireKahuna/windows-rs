@@ -1016,7 +1016,7 @@ fn native_grid_reorder_autoscroll_keeps_source_and_drop_geometry_coherent() -> R
     assert!(rows.iter().all(|r| r.state.get() == Vector2::zero()));
 
     let target = rows[7].id;
-    rig.tick(&[press(target), Report::Dragged { target, contact: 2, update: DragUpdate {
+    rig.tick(&[press(target), Report::Dragged { target, contact: 1, update: DragUpdate {
         phase: Phase::Free, from: Point { x: 70.0, y: 90.0 }, at: Point { x: 70.0, y: 10.0 },
         delta: Point { x: 0.0, y: -80.0 }, decided: true,
     } }], &mut out)?;
@@ -1032,7 +1032,7 @@ fn native_grid_reorder_autoscroll_keeps_source_and_drop_geometry_coherent() -> R
         rig.controls.refresh_reorder(&mut Front { scene: &mut rig.scene, back: &rig.back, env: rig.env }, &mut out)?;
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    rig.tick(&[Report::Canceled { target, contact: 2 }], &mut out)?;
+    rig.tick(&[Report::Canceled { target, contact: 1 }], &mut out)?;
     let stopped = rig.scene.hits().offset(viewport).y;
     scrolls.reorder_scroll(rig.controls.reorder_pointer(),
         &mut Front { scene: &mut rig.scene, back: &rig.back, env: rig.env })?;

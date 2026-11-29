@@ -863,14 +863,20 @@ impl<K> Element<'_, K> {
             row.front.flags |= bits_of(drive);
         }
         self.host().gestures.push((id, decl));
-        // A horizontal slider steps on the tilted wheel, which runs along it. The rotated wheel
-        // is left to the page it scrolls, so passing over a slider never takes a scroll.
-        let tilts = matches!(drive, Interaction::Slide(range) if !range.vertical);
-        if tilts {
+        // A valued control steps on the wheel that runs along it: a horizontal slider on the
+        // tilted wheel, a vertical slider and a knob on the rotated one. A horizontal slider
+        // leaves the rotated wheel to the page it scrolls, so passing over one never takes a
+        // scroll.
+        let axes = match drive {
+            Interaction::Press => None,
+            Interaction::Slide(range) if !range.vertical => Some(windows_scene::Axes::HORIZONTAL),
+            Interaction::Slide(_) | Interaction::Turn(_) => Some(windows_scene::Axes::VERTICAL),
+        };
+        if let Some(axes) = axes {
             let node = self.node_id();
-            self.host().mount_wheel(node, id, windows_scene::Axes::HORIZONTAL);
+            self.host().mount_wheel(node, id, axes);
         }
-        let wheel = if tilts { HitFlags::WHEEL } else { HitFlags::NONE };
+        let wheel = if axes.is_some() { HitFlags::WHEEL } else { HitFlags::NONE };
         self.hit(HitFlags::INTERACTIVE | HitFlags::GESTURE | wheel, role)
             .bind_scalar(range_of(drive), value)
     }
